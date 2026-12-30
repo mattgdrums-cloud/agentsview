@@ -27,6 +27,7 @@ import (
 	"go.kenn.io/agentsview/internal/parser/codex"
 	"go.kenn.io/agentsview/internal/postgres"
 	"go.kenn.io/agentsview/internal/requestsign"
+	"go.kenn.io/agentsview/internal/service"
 	"go.kenn.io/agentsview/internal/servicehttp"
 	"go.kenn.io/agentsview/internal/skills"
 	"go.kenn.io/agentsview/internal/storage"
@@ -98,7 +99,7 @@ func newMemorySessionStartCommand() *cobra.Command {
 			"With --hook, it also reads the agent's SessionStart input. " +
 			"For a new Claude Code or Codex session started by another one, " +
 			"it records the launcher as its parent. After a compaction, " +
-			"it prints how to search the session's earlier history.",
+			"it asks a running local daemon to sync that transcript within the remaining budget, then prints how to search earlier history.",
 		SilenceUsage: true,
 		Args:         cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -158,7 +159,11 @@ func runMemorySessionStartCommand(
 	// The hint runs even when the refresh settings are rejected, since the
 	// search tool doesn't read them.
 	if hook {
-		defer runSessionStartHook(cmd, started, err == nil && req.Mode != MemoryModeHostedReader)
+		mode := req.Mode
+		if err != nil {
+			mode = ""
+		}
+		defer runSessionStartHook(cmd, started, mode)
 	}
 	if err != nil {
 		return err
@@ -186,12 +191,12 @@ func runMemorySessionStartCommand(
 // hint and the launcher link. The launcher is found before the input is read,
 // so the process lookup doesn't eat into the time left after a late payload. A
 // hosted reader has no archive of its own to record the launcher in.
-func runSessionStartHook(cmd *cobra.Command, started time.Time, recordLauncher bool) {
+func runSessionStartHook(cmd *cobra.Command, started time.Time, mode MemorySessionStartMode) {
 	ctx, cancel := context.WithTimeout(cmd.Context(), memoryHookInputTimeout)
 	defer cancel()
 	var parent launchParent
 	var parentErr error
-	if recordLauncher {
+	if mode == MemoryModeLocal || mode == MemoryModeHostedContributor {
 		parent, parentErr = findLaunchParent(ctx)
 	}
 	agent := agenthook.AgentClaude
@@ -202,8 +207,15 @@ func runSessionStartHook(cmd *cobra.Command, started time.Time, recordLauncher b
 	if err != nil {
 		fmt.Fprintf(cmd.ErrOrStderr(), "agentsview memory hook: %v\n", err)
 	}
-	if err := printCompactionHistoryHint(cmd.OutOrStdout(), in); err != nil {
-		fmt.Fprintf(cmd.ErrOrStderr(), "agentsview memory hook: history hint: %v\n", err)
+	if compacted, checkErr := afterCompaction(in); checkErr != nil {
+		fmt.Fprintf(cmd.ErrOrStderr(), "agentsview memory hook: history hint: %v\n", checkErr)
+	} else if compacted {
+		if mode == MemoryModeLocal && os.Getenv("AGENTSVIEW_DISABLE_AUTO_SYNC") != "1" {
+			refreshCompactedTranscript(ctx, started, in, cmd.ErrOrStderr())
+		}
+		if err := printCompactionHistoryHint(cmd.OutOrStdout(), in); err != nil {
+			fmt.Fprintf(cmd.ErrOrStderr(), "agentsview memory hook: history hint: %v\n", err)
+		}
 	}
 	if parentErr == nil && err == nil {
 		parentErr = parent.record(ctx, cmd, in, started)
@@ -213,25 +225,50 @@ func runSessionStartHook(cmd *cobra.Command, started time.Time, recordLauncher b
 	}
 }
 
-// printCompactionHistoryHint tells a session that just compacted how to search
-// its earlier history, including a Codex session resumed after a manual
-// compaction it never reported. Claude Code and Codex add a SessionStart hook's
-// stdout to the agent's context.
-func printCompactionHistoryHint(w io.Writer, in *agenthook.SessionStartInput) error {
+// Codex can resume after a manual compaction it never reported.
+func afterCompaction(in *agenthook.SessionStartInput) (bool, error) {
 	if in == nil {
-		return nil
+		return false, nil
 	}
 	if in.Source == agenthook.SessionSourceResume && in.TranscriptPath != "" {
 		compacted, err := codex.CodexEndsWithCompaction(in.TranscriptPath)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
 		}
-		if !compacted {
-			return nil
-		}
-	} else if in.Source != agenthook.SessionSourceCompact {
-		return nil
+		return compacted, err
 	}
+	return in.Source == agenthook.SessionSourceCompact, nil
+}
+
+// The queued refresh reconciles periodic providers, not the Claude or Codex
+// file the agent will read next. Use the daemon's ordinary single-file sync
+// without starting a daemon or extending the refresh budget.
+func refreshCompactedTranscript(ctx context.Context, started time.Time, in *agenthook.SessionStartInput, stderr io.Writer) {
+	path := in.TranscriptPath
+	if !filepath.IsAbs(path) || !parser.IsValidSessionID(in.SessionID) {
+		return
+	}
+	name := filepath.Base(path)
+	if name != in.SessionID+".jsonl" && parser.CodexThreadIDFromSessionKey(parser.CodexSessionUUIDFromFilename(name)) != in.SessionID {
+		return
+	}
+	ctx, cancel := context.WithDeadline(ctx, started.Add(memorySessionStartTimeout))
+	defer cancel()
+	if ctx.Err() != nil {
+		return
+	}
+	server, err := localMemoryServer(ctx, true)
+	if err != nil || server.URL == "" {
+		return
+	}
+	if _, err := server.Backend(false, "").Sync(ctx, service.SyncInput{Path: path}); err != nil {
+		// A daemon error may include the full path or transcript details.
+		fmt.Fprintln(stderr, "agentsview memory hook: could not refresh the compacted transcript; recent turns may be delayed")
+	}
+}
+
+// Claude Code and Codex add a SessionStart hook's stdout to the agent's context.
+func printCompactionHistoryHint(w io.Writer, in *agenthook.SessionStartInput) error {
 	ids := fmt.Sprintf("session_id %q", in.SessionID)
 	// After a revert, Codex writes the thread's later turns to a file that
 	// AgentsView stores as its own session.
@@ -481,16 +518,24 @@ func probeHostedReaderPostgreSQL(
 // skips the request, since a server syncs when it starts, and it reports an
 // answering server it can't talk to.
 func requestLocalMemoryRefresh(ctx context.Context, hook bool) error {
+	server, err := localMemoryServer(ctx, hook)
+	if err != nil || server.URL == "" {
+		return err
+	}
+	return postMemoryRefresh(ctx, server.URL, server.Token)
+}
+
+func localMemoryServer(ctx context.Context, hook bool) (servicehttp.Server, error) {
 	cfg, err := daemonctl.LoadDaemonClientConfig(config.ScopeLocal)
 	if err != nil {
-		return fmt.Errorf("memory session-start: loading config: %w", err)
+		return servicehttp.Server{}, fmt.Errorf("memory session-start: loading config: %w", err)
 	}
 	var tr daemonctl.Transport
 	if hook {
 		rt := runtimestate.FindDaemonRuntime(ctx, cfg.DataDir, cfg.AuthToken)
 		if rt == nil {
 			_, err = runtimestate.FindIncompatibleWritableDaemonRuntime(ctx, cfg.DataDir, cfg.AuthToken)
-			return err
+			return servicehttp.Server{}, err
 		}
 		tr = daemonctl.TransportFromRuntime(rt)
 	} else {
@@ -498,20 +543,20 @@ func requestLocalMemoryRefresh(ctx context.Context, hook bool) error {
 			ctx, &cfg, daemonctl.IntentArchiveWrite, memorySessionStartTimeout,
 		)
 		if err != nil {
-			return fmt.Errorf("memory session-start: local daemon: %w", err)
+			return servicehttp.Server{}, fmt.Errorf("memory session-start: local daemon: %w", err)
 		}
 	}
 	if tr.Mode != daemonctl.TransportHTTP || tr.ReadOnly {
-		return errors.New(
+		return servicehttp.Server{}, errors.New(
 			"memory session-start: writable local daemon is unavailable",
 		)
 	}
 	if tr.Runtime != nil && tr.Runtime.NoSync {
-		return errors.New(
+		return servicehttp.Server{}, errors.New(
 			"memory session-start: local daemon was started with sync disabled",
 		)
 	}
-	return postMemoryRefresh(ctx, tr.URL, cfg.AuthToken)
+	return servicehttp.Server{URL: tr.URL, Token: cfg.AuthToken}, nil
 }
 
 func postMemoryRefresh(ctx context.Context, baseURL, token string) error {

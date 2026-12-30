@@ -3169,7 +3169,13 @@ existing debounce, credentials, embedding work, and push cadence.
 PostgreSQL read target without starting a local archive or claiming to refresh
 hosted data.
 
-When a Claude Code or Codex session compacts, `--hook` also prints one line
+When a Claude Code or Codex session compacts, a local hook also asks the
+running daemon to sync that session's transcript before the agent searches
+it. This uses the time left in the 1.9-second refresh window. If the daemon
+is busy or the transcript is unavailable, recent turns may still be missing
+until the file watcher catches up.
+
+Even if the sync fails, the compaction hook prints one line
 telling the agent to search that session's earlier history with
 `search_content` before reading its transcript file. Codex reports a manual
 compaction at the start of the next turn, so a Codex session closed right after
@@ -3186,7 +3192,7 @@ The hook records links only at startup, so resuming a run does not restore a
 missing link. If the Codex index or thread stays missing after a short retry,
 or its index or schema is newer than AgentsView supports, the link points to
 the original thread page; after a revert, that may be an earlier page. Set
-`AGENTSVIEW_DISABLE_AUTO_SYNC=1` to skip the automatic request.
+`AGENTSVIEW_DISABLE_AUTO_SYNC=1` to skip both automatic refresh requests.
 Launcher links, explicit sync commands, and searches still work. Restart a
 contributor owner started by an older binary once so it advertises the
 lifecycle wake endpoint. Contributor wake works on macOS and Linux, while

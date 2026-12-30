@@ -3,6 +3,7 @@ package agenttools
 import (
 	"bytes"
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -28,6 +29,7 @@ import (
 	"go.kenn.io/agentsview/internal/cli/runtimestate"
 	"go.kenn.io/agentsview/internal/cli/runtimetest"
 	"go.kenn.io/agentsview/internal/config"
+	"go.kenn.io/agentsview/internal/service"
 	"go.kenn.io/agentsview/internal/servicehttp"
 	"go.kenn.io/agentsview/internal/skills"
 	"go.kenn.io/agentsview/internal/storage"
@@ -582,4 +584,116 @@ func TestPostMemoryRefreshTargetsAuthenticatedQueueRoute(t *testing.T) {
 	require.NoError(t, postMemoryRefresh(
 		t.Context(), server.URL+"/memory-base/", "test-token",
 	))
+}
+
+func TestMemoryHookRefreshesCompactedTranscript(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, mode, fileID                                   string
+		codex, disabled, rejected, busy, expired, wantSync, wantHint bool
+	}{
+		{name: "claude", source: "compact", wantSync: true, wantHint: true},
+		{name: "codex", source: "compact", codex: true, wantSync: true, wantHint: true},
+		{name: "codex manual compact", source: "resume", codex: true, wantSync: true, wantHint: true},
+		{name: "codex revert", source: "compact", codex: true, fileID: clitest.ChildSessionID + "_" + histB, wantSync: true, wantHint: true},
+		{name: "wrong session", source: "compact", fileID: histB, wantHint: true},
+		{name: "hosted reader", source: "compact", mode: "hosted-reader", wantHint: true},
+		{name: "hosted contributor", source: "compact", mode: "hosted-contributor", wantHint: true},
+		{name: "invalid settings", source: "compact", mode: "invalid", wantHint: true},
+		{name: "clear", source: "clear"},
+		{name: "normal startup", source: "startup"},
+		{name: "opt out", source: "compact", disabled: true, wantHint: true},
+		{name: "budget already spent", source: "compact", expired: true, wantHint: true},
+		{name: "busy daemon", source: "compact", busy: true, wantSync: true, wantHint: true},
+		{name: "refresh refused", source: "compact", rejected: true, wantSync: true, wantHint: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("AGENTSVIEW_DATA_DIR", dir)
+			mode := tc.mode
+			if mode == "" {
+				mode = "local"
+			} else {
+				original := RunMemorySessionStart
+				t.Cleanup(func() { RunMemorySessionStart = original })
+				RunMemorySessionStart = func(context.Context, MemorySessionStartRequest) error { return nil }
+			}
+			t.Setenv("AGENTSVIEW_DISABLE_AUTO_SYNC", "")
+			if tc.disabled {
+				t.Setenv("AGENTSVIEW_DISABLE_AUTO_SYNC", "1")
+			}
+			daemontest.ForbidStartBackgroundServeForTransport(t, "a hook cannot start a daemon")
+			stubLaunchProcesses(t, clitest.FakeProcess{Name: "sh"})
+			id := tc.fileID
+			if id == "" {
+				id = clitest.ChildSessionID
+			}
+			path := filepath.Join(dir, id+".jsonl")
+			if tc.codex {
+				path = writeHistoryRollout(t, dir, "10-00-00", id,
+					`{"type":"compacted","payload":{"message":"","replacement_history":[]}}`)
+			}
+			path = filepath.ToSlash(path)
+			var requests atomic.Int32
+			ping := daemon.NewPingHandler(daemon.PingHandlerOptions{Service: runtimestate.DaemonService, Version: buildinfo.Version})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v1/memory/refresh":
+					w.WriteHeader(http.StatusAccepted)
+				case "/api/v1/sessions/sync":
+					requests.Add(1)
+					var input service.SyncInput
+					assert.NoError(t, json.UnmarshalRead(r.Body, &input))
+					assert.Equal(t, service.SyncInput{Path: path}, input)
+					if tc.busy {
+						select {
+						case <-r.Context().Done():
+						case <-time.After(10 * time.Second):
+							t.Error("hook did not cancel a blocked sync")
+						}
+						return
+					}
+					if tc.rejected {
+						http.Error(w, "private diagnostic", http.StatusConflict)
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{}`)
+				default:
+					ping.ServeHTTP(w, r)
+				}
+			}))
+			t.Cleanup(server.Close)
+			host, port := clitest.SplitTestServerURL(t, server.URL)
+			runtimetest.WriteDaemonRuntime(t, dir, host, port, buildinfo.Version, false)
+			var out, stderr bytes.Buffer
+			cmd := newMemorySessionStartCommand()
+			args := []string{"--hook", "--mode", mode}
+			if mode == "hosted-reader" {
+				args = append(args, "--pg")
+			}
+			cmd.SetArgs(args)
+			cmd.SetIn(strings.NewReader(strings.Replace(clitest.SessionStartPayload(tc.source), "/tmp/t.jsonl", path, 1)))
+			cmd.SetOut(&out)
+			cmd.SetErr(&stderr)
+			started := time.Now()
+			if tc.expired {
+				cmd.SetContext(t.Context())
+				runSessionStartHook(cmd, started.Add(-memorySessionStartTimeout), MemoryModeLocal)
+			} else {
+				require.NoError(t, cmd.ExecuteContext(t.Context()))
+			}
+			if tc.busy {
+				assert.GreaterOrEqual(t, time.Since(started), memorySessionStartTimeout)
+			}
+			if tc.wantSync {
+				assert.Equal(t, int32(1), requests.Load())
+			} else {
+				assert.Zero(t, requests.Load())
+			}
+			assert.Equal(t, tc.wantHint, strings.Contains(out.String(), "search_content"))
+			assert.Equal(t, tc.rejected || tc.busy, strings.Contains(stderr.String(), "recent turns may be delayed"))
+			assert.NotContains(t, out.String()+stderr.String(), "private diagnostic")
+			assert.NotContains(t, out.String()+stderr.String(), path)
+		})
+	}
 }
