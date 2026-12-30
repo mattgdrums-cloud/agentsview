@@ -978,15 +978,15 @@ fixtures retain this field; missing identities remain source-local.
   with the same words.
 
 - **Incoming worker assignments (checked 2026-12-30):** In 12 synthetic
-  Codex 0.180.0-alpha.5.1 worker rollouts, the incoming
-  `response_item` of type `agent_message` addressed the worker's agent
-  path. The first `input_text` block held the assignment in the clear
-  alongside an opaque block. The assignment starts with
-  `Message Type: NEW_TASK`, then the task name, sender and payload.
-  The developer message instead described the format. Preserve the
-  existing readable delivery when present. Otherwise use the addressed
-  assignment and mark it as a harness message. A receipt alone is not a
-  task. See `TestParseCodexSession_PlaintextWorkerAssignment`.
+  Codex 0.180.0-alpha.5.1 worker rollouts, 16 addressed incoming
+  `agent_message` events had a clear `input_text` header with
+  `Message Type: NEW_TASK`, task name, sender and an empty payload.
+  An opaque block followed. An earlier synthetic fixture included a
+  plaintext payload. That tests a separate fallback. Keep any readable
+  delivery first. For only a header, mark the unavailable text with a
+  system notice. Leave the user turn count and task title alone.
+  See `TestParseCodexSession_HeaderOnlyAssignmentIsSystemNotice`
+  and `TestParseCodexSession_PlaintextWorkerAssignment`.
 
 - **Rollbacks:** Codex keeps the old turns in the file and writes a
   `thread_rolled_back` event. AgentsView drops the last `num_turns` turns from

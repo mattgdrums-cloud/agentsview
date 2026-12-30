@@ -613,8 +613,17 @@ func isCodexInjectedImage(payload gjson.Result) bool {
 func (b *codexSessionBuilder) handleAgentMessage(
 	payload gjson.Result, ts time.Time,
 ) {
-	content := extractCodexInboundAgentMessage(payload, b.AgentPath)
+	content, notice := extractCodexInboundAgentMessage(payload, b.AgentPath)
 	if strings.TrimSpace(content) == "" {
+		return
+	}
+	if notice {
+		// A dispatch header proves routing only. Leave user turns and the title unchanged.
+		b.sink.AppendMessage(parser.ParsedMessage{
+			CodexOrigin:   parser.CodexMessageOrigin{Line: b.sourceLine, TurnID: b.sourceTurnID, InTurn: b.sourceInTurn, TurnContext: len(b.sourceTurnContexts)},
+			CodexImported: b.ImportedTurn,
+			Role:          parser.RoleSystem, IsSystem: true, Content: content, ContentLength: len(content), Timestamp: ts,
+		})
 		return
 	}
 	if b.ObserveUserPrompt(content) {
@@ -1854,13 +1863,13 @@ const codexAssignmentHeader = "Message Type: NEW_TASK\nTask name: "
 
 func extractCodexInboundAgentMessage(
 	payload gjson.Result, agentPath string,
-) string {
+) (content string, notice bool) {
 	if agentPath == "" ||
 		strings.TrimSpace(payload.Get("recipient").Str) != agentPath {
-		return ""
+		return "", false
 	}
 	var texts []string
-	var assignment string
+	var assignment, headerOnly string
 	payload.Get("content").ForEach(
 		func(_, block gjson.Result) bool {
 			switch block.Get("type").Str {
@@ -1870,8 +1879,12 @@ func extractCodexInboundAgentMessage(
 				text := block.Get("text").Str
 				if strings.HasPrefix(text, codexAssignmentHeader) {
 					header, body, ok := strings.Cut(text, "\nPayload:\n")
-					if ok && strings.Contains(header, "\nSender: ") && strings.TrimSpace(body) != "" {
-						assignment = text
+					if ok && strings.Contains(header, "\nSender: ") {
+						if strings.TrimSpace(body) != "" {
+							assignment = text
+						} else {
+							headerOnly = header + "\n[Assignment text unavailable]"
+						}
 					}
 				}
 			case "encrypted_content":
@@ -1883,10 +1896,13 @@ func extractCodexInboundAgentMessage(
 			return true
 		},
 	)
-	if len(texts) == 0 {
-		return assignment
+	if len(texts) != 0 {
+		return strings.Join(texts, "\n"), false
 	}
-	return strings.Join(texts, "\n")
+	if assignment != "" {
+		return assignment, false
+	}
+	return headerOnly, headerOnly != ""
 }
 
 // isCodexEncryptedToolContent recognizes the URL-safe base64 envelope used

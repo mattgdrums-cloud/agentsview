@@ -349,6 +349,31 @@ func TestParseCodexSession_SubagentActivityLinksSpawn(t *testing.T) {
 	assert.False(t, codexIncrementalNeedsFullParse(interacted))
 }
 
+func TestParseCodexSession_HeaderOnlyAssignmentIsSystemNotice(t *testing.T) {
+	t.Parallel()
+	const header = "Message Type: NEW_TASK\nTask name: /root/worker\nSender: /root\nPayload:\n"
+	const opaque = "gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+	item := func(recipient, delivered string) string {
+		return testjsonl.CodexAgentMessageJSON("/root", recipient, header, delivered, testkit.TimeEarlyS5)
+	}
+	meta := testjsonl.CodexSubagentSessionMetaJSON("child", "parent", "/tmp/project", "user", testkit.TimeEarly)
+	content := testjsonl.JoinJSONL(meta, item("/root/other", opaque), item("/root/worker", opaque),
+		testjsonl.CodexMsgJSON("assistant", "Checked.", testkit.TimeLate))
+	sess, msgs := runCodexParserTest(t, "test.jsonl", content, false)
+	require.NotNil(t, sess)
+	require.Len(t, msgs, 2)
+	assert.Equal(t, parser.RoleSystem, msgs[0].Role)
+	assert.True(t, msgs[0].IsSystem)
+	assert.Equal(t, "Message Type: NEW_TASK\nTask name: /root/worker\nSender: /root\n[Assignment text unavailable]", msgs[0].Content)
+	assert.Empty(t, sess.FirstMessage)
+	assert.Equal(t, "worker", sess.SessionName)
+	assert.Equal(t, parser.RoleAssistant, msgs[1].Role)
+	_, plain := runCodexParserTest(t, "delivery.jsonl", testjsonl.JoinJSONL(meta, item("/root/worker", "Check defaults.")), false)
+	require.Len(t, plain, 1)
+	assert.Equal(t, parser.RoleUser, plain[0].Role)
+	assert.Equal(t, "Check defaults.", plain[0].Content)
+}
+
 func TestParseCodexSession_PlaintextWorkerAssignment(t *testing.T) {
 	t.Parallel()
 	const task = "Message Type: NEW_TASK\nTask name: /root/worker\nSender: /root\nPayload:\nCheck the default."
