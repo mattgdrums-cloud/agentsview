@@ -596,6 +596,24 @@ func TestAntigravityCLIImplicitPlaceholderUpgradeScope(t *testing.T) {
 	}
 }
 
+func TestCodexWorkerAssignmentScope(t *testing.T) {
+	t.Parallel()
+	require.ElementsMatch(t, parser.CodexFormatAgents(), db.ScopedDataVersionProviders(293, 294))
+	d := coretest.Open(t)
+	query := "SELECT " + db.DataVersionSessionScopes[294] + " FROM (SELECT 'codex' AS agent, ? AS file_path)"
+	for input, want := range map[string]bool{
+		`{"text":"Message Type: NEW_TASK\nTask name: worker"}`: true,
+		`{"text":"Message Type: NEW\u005fTASK"}`:               true,
+		`{"text":"Message Type: MESSAGE"}`:                     false,
+	} {
+		path := filepath.Join(t.TempDir(), "session.jsonl")
+		require.NoError(t, os.WriteFile(path, []byte(input), 0o600))
+		var matched bool
+		require.NoError(t, d.Reader().QueryRow(t.Context(), query, path).Scan(&matched))
+		assert.Equal(t, want, matched, input)
+	}
+}
+
 func TestCommandExitScope(t *testing.T) {
 	t.Parallel()
 	require.ElementsMatch(t, parser.CodexFormatAgents(), db.ScopedDataVersionProviders(291, 292))

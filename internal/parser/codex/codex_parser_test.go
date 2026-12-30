@@ -349,6 +349,35 @@ func TestParseCodexSession_SubagentActivityLinksSpawn(t *testing.T) {
 	assert.False(t, codexIncrementalNeedsFullParse(interacted))
 }
 
+func TestParseCodexSession_PlaintextWorkerAssignment(t *testing.T) {
+	t.Parallel()
+	const task = "Message Type: NEW_TASK\nTask name: /root/worker\nSender: /root\nPayload:\nCheck the default."
+	plain := func(recipient, text string) string {
+		const opaque = "gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+		return testjsonl.CodexAgentMessageJSON("/root", recipient, text, opaque, testkit.TimeEarlyS5)
+	}
+	content := testjsonl.JoinJSONL(
+		testjsonl.CodexSubagentSessionMetaJSON("child", "parent", "/tmp/project", "user", testkit.TimeEarly),
+		testjsonl.CodexMsgJSON("developer", "Message Type: NEW_TASK | MESSAGE | FINAL_ANSWER", testkit.TimeEarlyS1),
+		testjsonl.CodexMsgJSON("user", "<environment_context>\n<cwd>/tmp/project</cwd>\n</environment_context>", testkit.TimeEarlyS1),
+		plain("/root/other", strings.ReplaceAll(task, "/root/worker", "/root/other")),
+		plain("/root/worker", "Task received from parent."),
+		plain("/root/worker", "Message Type: NEW_TASK | MESSAGE | FINAL_ANSWER"),
+		plain("/root/worker", task),
+		testjsonl.CodexAgentMessageJSON("/root/worker", "/root", task, "", testkit.TimeLate),
+		testjsonl.CodexMsgJSON("assistant", "Checked.", testkit.TimeLate),
+	)
+	sess, msgs := runCodexParserTest(t, "test.jsonl", content, false)
+	require.NotNil(t, sess)
+	require.Len(t, msgs, 2)
+	assert.Equal(t, parser.RoleUser, msgs[0].Role)
+	assert.Equal(t, task, msgs[0].Content)
+	assert.Equal(t, parser.SourceSubtypeHarnessMessage, msgs[0].SourceSubtype)
+	assert.Equal(t, "codex:child", sess.ID)
+	assert.Contains(t, sess.FirstMessage, "Check the default.")
+	assert.Equal(t, parser.RoleAssistant, msgs[1].Role)
+}
+
 func TestParseCodexSession_InboundAgentMessagesAreUserTurns(t *testing.T) {
 	t.Parallel()
 	const (

@@ -634,7 +634,7 @@ func (b *codexSessionBuilder) handleAgentMessage(
 		ContentLength: len(content),
 		Model:         b.Model,
 	}
-	if parser.IsHarnessMessage(content) {
+	if parser.IsHarnessMessage(content) || strings.HasPrefix(content, codexAssignmentHeader) {
 		msg.SourceSubtype = parser.SourceSubtypeHarnessMessage
 	}
 	b.sink.AppendMessage(msg)
@@ -1850,6 +1850,8 @@ func extractCodexContent(payload gjson.Result) string {
 	return strings.Join(extractCodexTextBlocks(payload), "\n")
 }
 
+const codexAssignmentHeader = "Message Type: NEW_TASK\nTask name: "
+
 func extractCodexInboundAgentMessage(
 	payload gjson.Result, agentPath string,
 ) string {
@@ -1858,9 +1860,21 @@ func extractCodexInboundAgentMessage(
 		return ""
 	}
 	var texts []string
+	var assignment string
 	payload.Get("content").ForEach(
 		func(_, block gjson.Result) bool {
-			if block.Get("type").Str == "encrypted_content" {
+			switch block.Get("type").Str {
+			case "input_text":
+				// Recent workers receive the task in clear alongside an opaque
+				// block. Never promote a delivery receipt or developer template.
+				text := block.Get("text").Str
+				if strings.HasPrefix(text, codexAssignmentHeader) {
+					header, body, ok := strings.Cut(text, "\nPayload:\n")
+					if ok && strings.Contains(header, "\nSender: ") && strings.TrimSpace(body) != "" {
+						assignment = text
+					}
+				}
+			case "encrypted_content":
 				text := block.Get("encrypted_content").Str
 				if text != "" && !isCodexEncryptedToolContent(text) {
 					texts = append(texts, text)
@@ -1869,6 +1883,9 @@ func extractCodexInboundAgentMessage(
 			return true
 		},
 	)
+	if len(texts) == 0 {
+		return assignment
+	}
 	return strings.Join(texts, "\n")
 }
 
